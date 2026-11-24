@@ -29,29 +29,29 @@ int main(void) {
     struct sockaddr_un addr;
     unsigned char buf[BUF_SIZE];
 
-    /* 1. Удаляем старый файл сокета, если он есть */
+    //1. Удаляем старый файл сокета, если он существует
     unlink(SOCKET_PATH);
 
-    /* 2. Создаём сокет */
+    // 2. Создаём сокет
     server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (server_fd < 0) {
         perror("socket");
         exit(EXIT_FAILURE);
     }
 
-    /* 3. Настраиваем адрес */
+    // 3. Настраиваем адрес
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
 
-    /* 4. Привязываем сокет к файлу */
+    // 4. Привязываем сокет к файлу
     if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("bind");
         close(server_fd);
         exit(EXIT_FAILURE);
     }
 
-    /* 5. Начинаем слушать */
+    // 5. Начинаем слушать
     if (listen(server_fd, 5) < 0) {
         perror("listen");
         close(server_fd);
@@ -62,7 +62,7 @@ int main(void) {
     printf("Сервер запущен. Ожидание подключений на %s...\n", SOCKET_PATH);
     fflush(stdout);
 
-    /* 6. Принимаем соединение (блокируется до клиента) */
+    // 6. Принимаем соединение (блокируется до клиента)
     client_fd = accept(server_fd, NULL, NULL);
     if (client_fd < 0) {
         perror("accept");
@@ -74,7 +74,7 @@ int main(void) {
     printf("Клиент подключился!\n");
     fflush(stdout);
 
-    /* 7. Читаем данные, переводим в верхний регистр и выводим */
+    // 7. Читаем данные, переводим в верхний регистр и выводим
     for (;;) {
         ssize_t n = read(client_fd, buf, sizeof(buf));
         if (n < 0) {
@@ -83,7 +83,7 @@ int main(void) {
             break;
         }
         if (n == 0) {
-            /* EOF — клиент закрыл соединение */
+            // EOF - клиент закрыл соединение
             break;
         }
 
@@ -96,7 +96,7 @@ int main(void) {
     printf("\nКлиент отключился. Завершение работы сервера.\n");
     fflush(stdout);
 
-    /* 8. Завершение: закрываем дескрипторы и удаляем файл сокета */
+    // 8. Завершение: закрываем дескрипторы и удаляем файл сокета
     close(client_fd);
     close(server_fd);
     unlink(SOCKET_PATH);

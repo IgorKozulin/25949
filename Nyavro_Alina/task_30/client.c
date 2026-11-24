@@ -31,22 +31,22 @@ int main(void) {
     int sock_fd;
     struct sockaddr_un addr;
 
-    /* Игнорируем SIGPIPE, чтобы write возвращал EPIPE вместо убийства процесса */
+    // Игнорируем SIGPIPE, чтобы write возвращал EPIPE вместо убийства процесса
     signal(SIGPIPE, SIG_IGN);
 
-    /* 1. Создаём сокет */
+    // 1. Создаём сокет
     sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (sock_fd < 0) {
         perror("socket");
         exit(EXIT_FAILURE);
     }
 
-    /* 2. Настраиваем адрес */
+    // 2. Настраиваем адрес
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
 
-    /* 3. Подключаемся к серверу */
+    // 3. Подключаемся к серверу 
     if (connect(sock_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("connect");
         close(sock_fd);
@@ -55,7 +55,7 @@ int main(void) {
 
     printf("Подключено к серверу. Отправка сообщений...\n");
 
-    /* 4. Отправляем подготовленные сообщения */
+    // 4. Отправляем сообщения
     const char *messages[] = {
         "Hello World!\n",
         "This is a Test Message!!!\n",
@@ -69,7 +69,7 @@ int main(void) {
 
     printf("[CLIENT] Все сообщения отправлены. Закрытие соединения...\n");
 
-    /* 5. Закрываем сокет — сервер получит EOF */
+    // 5. Закрываем сокет - сервер получит EOF
     close(sock_fd);
 
     return 0;
