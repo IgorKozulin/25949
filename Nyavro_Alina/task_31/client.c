@@ -35,19 +35,23 @@ int main(int argc, char *argv[]) {
 
     signal(SIGPIPE, SIG_IGN);
 
+    // 1.
     sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (sock_fd < 0) { perror("socket"); exit(EXIT_FAILURE); }
 
+    // 2.
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
 
+    // 3.
     if (connect(sock_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("connect"); close(sock_fd); exit(EXIT_FAILURE);
     }
 
     printf("[%s] Подключено к серверу. Отправка сообщений...\n", name);
 
+    // 4.
     const char *messages[] = {
         "hello from client\n",
         "this is a test message\n",
@@ -60,7 +64,7 @@ int main(int argc, char *argv[]) {
             printf("[%s] Отправляю: %s", name, buf);
             write_all(sock_fd, buf, (size_t)n);
         }
-        usleep(500000); /* 0.5 сек — для наглядной параллельности */
+        usleep(500000); // 0.5 сек между отправками
     }
 
     printf("[%s] Все сообщения отправлены. Закрытие соединения...\n", name);
