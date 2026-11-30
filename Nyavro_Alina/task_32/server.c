@@ -177,7 +177,7 @@ int main(void) {
                     drop_client(c, &clients_count);
                 }
             } else if (n == 0) {
-                /* EOF — клиент отключился */
+                /* EOF - клиент отключился */
                 drop_client(c, &clients_count);
             } else {
                 perror("aio_return");

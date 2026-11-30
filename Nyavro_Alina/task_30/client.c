@@ -45,7 +45,7 @@ int main(void) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
-
+for (;;)for (;;)
     // 3. Подключаемся к серверу 
     if (connect(sock_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("connect");
