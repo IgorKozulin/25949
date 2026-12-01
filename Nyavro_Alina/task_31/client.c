@@ -64,7 +64,7 @@ int main(int argc, char *argv[]) {
             printf("[%s] Отправляю: %s", name, buf);
             write_all(sock_fd, buf, (size_t)n);
         }
-        usleep(1000000); 
+        usleep(3000000); 
     }
 
     printf("[%s] Все сообщения отправлены. Закрытие соединения...\n", name);
