@@ -1,3 +1,8 @@
+#include <sys/ioctl.h>
+#ifdef __sun
+#include <sys/filio.h>
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,13 +53,28 @@ int enable_async_io(int fd)
         return -1;
     }
 
-    /* O_NONBLOCK — чтобы read/accept не зависали, когда данные кончились;
-     * O_ASYNC    — чтобы ядро присылало SIGIO при появлении новых данных/подключений */
-    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK | O_ASYNC) == -1)
+    /* Переводим сокет в неблокирующий режим */
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1)
     {
         perror("fcntl(F_SETFL)");
         return -1;
     }
+
+    /* Включаем генерацию SIGIO: в Solaris через ioctl(FIOASYNC), в Linux через O_ASYNC */
+#ifdef FIOASYNC
+    int on = 1;
+    if (ioctl(fd, FIOASYNC, &on) == -1)
+    {
+        perror("ioctl(FIOASYNC)");
+        return -1;
+    }
+#elif defined(O_ASYNC)
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK | O_ASYNC) == -1)
+    {
+        perror("fcntl(O_ASYNC)");
+        return -1;
+    }
+#endif
 
     return 0;
 }
