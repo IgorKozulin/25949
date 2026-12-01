@@ -1,8 +1,3 @@
-#include <sys/ioctl.h>
-#ifdef __sun
-#include <sys/filio.h>
-#endif
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +9,10 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/ioctl.h>
+#ifdef __sun
+#include <sys/filio.h>
+#endif
 
 #define SOCKET_PATH "./unix_sock_32"
 #define MAX_CLIENTS 64
@@ -22,24 +21,20 @@
 static volatile sig_atomic_t io_ready = 0;
 static volatile sig_atomic_t keep_running = 1;
 
-/* Обработчик сигнала ввода-вывода (SIGIO / SIGPOLL) */
-void handle_sigio(int sig)
+static void handle_sigio(int sig)
 {
     (void)sig;
     io_ready = 1;
 }
 
-/* Обработчик Ctrl+C для корректного удаления файла сокета */
-void handle_sigint(int sig)
+static void handle_sigint(int sig)
 {
     (void)sig;
     keep_running = 0;
 }
 
-/* Перевод сокета в неблокирующий асинхронный режим (генерация SIGIO при событиях) */
-int enable_async_io(int fd)
+static int enable_async_io(int fd)
 {
-    /* Указываем ядру, какому процессу (PID) слать сигнал SIGIO */
     if (fcntl(fd, F_SETOWN, getpid()) == -1)
     {
         perror("fcntl(F_SETOWN)");
@@ -53,14 +48,12 @@ int enable_async_io(int fd)
         return -1;
     }
 
-    /* Переводим сокет в неблокирующий режим */
     if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1)
     {
         perror("fcntl(F_SETFL)");
         return -1;
     }
 
-    /* Включаем генерацию SIGIO: в Solaris через ioctl(FIOASYNC), в Linux через O_ASYNC */
 #ifdef FIOASYNC
     int on = 1;
     if (ioctl(fd, FIOASYNC, &on) == -1)
@@ -82,6 +75,7 @@ int enable_async_io(int fd)
 int main(void)
 {
     int server_fd;
+    int active_clients = 0;
     int client_fds[MAX_CLIENTS];
     struct sockaddr_un addr;
     struct sigaction sa_io, sa_int;
@@ -92,7 +86,6 @@ int main(void)
         client_fds[i] = -1;
     }
 
-    /* 1. Настраиваем обработчики SIGIO и SIGINT */
     memset(&sa_io, 0, sizeof(sa_io));
     sa_io.sa_handler = handle_sigio;
     sigemptyset(&sa_io.sa_mask);
@@ -111,7 +104,6 @@ int main(void)
         return EXIT_FAILURE;
     }
 
-    /* 2. Блокируем SIGIO на время проверки флагов, чтобы не потерять сигнал до sigsuspend() */
     sigemptyset(&block_mask);
     sigaddset(&block_mask, SIGIO);
     if (sigprocmask(SIG_BLOCK, &block_mask, &old_mask) == -1)
@@ -120,7 +112,6 @@ int main(void)
         return EXIT_FAILURE;
     }
 
-    /* 3. Создаем, привязываем и начинаем слушать Unix domain socket */
     server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (server_fd == -1)
     {
@@ -149,7 +140,6 @@ int main(void)
         return EXIT_FAILURE;
     }
 
-    /* Включаем генерацию SIGIO для слушающего сокета */
     if (enable_async_io(server_fd) == -1)
     {
         close(server_fd);
@@ -157,12 +147,12 @@ int main(void)
         return EXIT_FAILURE;
     }
 
-    printf("Сервер (async I/O) запущен на '%s'. Ожидание клиентов (Ctrl+C для выхода)...\n", SOCKET_PATH);
+    printf("[СЕРВЕР] Запущен (SIGIO async) на '%s'. Ожидание клиентов (Ctrl+C для выхода)...\n",
+           SOCKET_PATH);
     fflush(stdout);
 
     while (keep_running)
     {
-        /* Если событий пока нет — атомарно разблокируем SIGIO и засыпаем до прихода сигнала */
         while (!io_ready && keep_running)
         {
             sigsuspend(&old_mask);
@@ -173,10 +163,9 @@ int main(void)
             break;
         }
 
-        /* Сбрасываем флаг перед вычитыванием всех накопившихся событий */
         io_ready = 0;
 
-        /* 4. Принимаем ВСЕ накопившиеся входящие подключения */
+        /* 1. Принимаем все накопившиеся подключения */
         while (1)
         {
             int cfd = accept(server_fd, NULL, NULL);
@@ -184,7 +173,7 @@ int main(void)
             {
                 if (errno == EAGAIN || errno == EWOULDBLOCK)
                 {
-                    break; /* Очередь новых подключений пуста */
+                    break;
                 }
                 perror("accept");
                 break;
@@ -202,6 +191,10 @@ int main(void)
                 if (client_fds[i] == -1)
                 {
                     client_fds[i] = cfd;
+                    active_clients++;
+                    printf("[СЕРВЕР] Новый клиент подключен (fd=%d). Всего: %d\n",
+                           cfd, active_clients);
+                    fflush(stdout);
                     added = 1;
                     break;
                 }
@@ -209,15 +202,16 @@ int main(void)
 
             if (!added)
             {
-                fprintf(stderr, "Достигнут лимит клиентов.\n");
+                fprintf(stderr, "[СЕРВЕР] Достигнут лимит клиентов.\n");
                 close(cfd);
             }
         }
 
-        /* 5. Вычитываем доступные данные от ВСЕХ активных клиентов */
+        /* 2. Вычитываем доступные данные от всех клиентов */
         for (int i = 0; i < MAX_CLIENTS; i++)
         {
-            if (client_fds[i] == -1)
+            int cfd = client_fds[i];
+            if (cfd == -1)
             {
                 continue;
             }
@@ -225,35 +219,43 @@ int main(void)
             char buf[BUF_SIZE];
             while (1)
             {
-                ssize_t bytes_read = read(client_fds[i], buf, sizeof(buf));
+                ssize_t bytes_read = read(cfd, buf, sizeof(buf));
                 if (bytes_read > 0)
                 {
                     for (ssize_t j = 0; j < bytes_read; j++)
                     {
                         buf[j] = (char)toupper((unsigned char)buf[j]);
                     }
+                    printf("[Клиент %d]: ", cfd);
+                    fflush(stdout);
                     if (write(STDOUT_FILENO, buf, (size_t)bytes_read) == -1)
                     {
-                        perror("write stdout");
+                        perror("write");
                     }
                 }
                 else if (bytes_read == 0)
                 {
-                    /* Клиент закрыл соединение */
-                    close(client_fds[i]);
+                    close(cfd);
                     client_fds[i] = -1;
+                    active_clients--;
+                    printf("[СЕРВЕР] Клиент %d отключился.\n", cfd);
+                    printf("[СЕРВЕР] Осталось клиентов: %d\n", active_clients);
+                    fflush(stdout);
                     break;
                 }
                 else
                 {
                     if (errno == EAGAIN || errno == EWOULDBLOCK)
                     {
-                        /* Данных от этого клиента больше нет — переходим к следующему */
                         break;
                     }
                     perror("read");
-                    close(client_fds[i]);
+                    close(cfd);
                     client_fds[i] = -1;
+                    active_clients--;
+                    printf("[СЕРВЕР] Клиент %d отключился.\n", cfd);
+                    printf("[СЕРВЕР] Осталось клиентов: %d\n", active_clients);
+                    fflush(stdout);
                     break;
                 }
             }
@@ -269,15 +271,7 @@ int main(void)
     }
     close(server_fd);
     unlink(SOCKET_PATH);
-    printf("\nСервер остановлен.\n");
+    printf("\n[СЕРВЕР] Остановлен.\n");
 
     return EXIT_SUCCESS;
 }
-
-/*
-gcc -std=gnu99 -Wall -Wextra task32_server.c -o server32 -lsocket -lnsl
-gcc -std=gnu99 -Wall -Wextra task32_client.c -o client32 -lsocket -lnsl
-
-./server32 &
-./client32 "first async client" 5 & ./client32 "second async client" 5 &
-*/

@@ -16,7 +16,7 @@
 
 static volatile sig_atomic_t keep_running = 1;
 
-void handle_sigint(int sig)
+static void handle_sigint(int sig)
 {
     (void)sig;
     keep_running = 0;
@@ -25,16 +25,19 @@ void handle_sigint(int sig)
 int main(void)
 {
     int server_fd;
+    int active_clients = 0;
     struct sockaddr_un addr;
-    /* Массив структур для poll: индекс 0 — слушающий сокет, 1..MAX_CLIENTS — клиенты */
     struct pollfd fds[MAX_CLIENTS + 1];
     struct sigaction sa;
 
-    /* Настраиваем корректный выход по Ctrl+C, чтобы удалить файл сокета */
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handle_sigint;
     sigemptyset(&sa.sa_mask);
-    sigaction(SIGINT, &sa, NULL);
+    if (sigaction(SIGINT, &sa, NULL) == -1)
+    {
+        perror("sigaction");
+        return EXIT_FAILURE;
+    }
 
     server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (server_fd == -1)
@@ -64,34 +67,33 @@ int main(void)
         return EXIT_FAILURE;
     }
 
-    /* Инициализируем таблицу дескрипторов для poll() */
     fds[0].fd = server_fd;
-    fds[0].events = POLLIN; /* Ждем входящих подключений */
+    fds[0].events = POLLIN;
 
     for (int i = 1; i <= MAX_CLIENTS; i++)
     {
-        fds[i].fd = -1; /* Ядро игнорирует элементы с отрицательным fd */
+        fds[i].fd = -1;
         fds[i].events = POLLIN;
     }
 
-    printf("Сервер запущен (сокет '%s'). Ожидание клиентов (Ctrl+C для выхода)...\n", SOCKET_PATH);
+    printf("[СЕРВЕР] Запущен (poll) на '%s'. Ожидание клиентов (Ctrl+C для выхода)...\n",
+           SOCKET_PATH);
     fflush(stdout);
 
     while (keep_running)
     {
-        /* Ждем событий на любом из сокетов (-1 = ждать бесконечно) */
         int ready = poll(fds, MAX_CLIENTS + 1, -1);
         if (ready == -1)
         {
             if (errno == EINTR)
             {
-                continue; /* Прервано сигналом (например, Ctrl+C) */
+                continue;
             }
             perror("poll");
             break;
         }
 
-        /* 1. Проверяем слушающий сокет: не пришел ли новый клиент? */
+        /* 1. Новое подключение */
         if (fds[0].revents & POLLIN)
         {
             int client_fd = accept(server_fd, NULL, NULL);
@@ -108,22 +110,27 @@ int main(void)
                     {
                         fds[i].fd = client_fd;
                         fds[i].events = POLLIN;
+                        active_clients++;
+                        printf("[СЕРВЕР] Новый клиент подключен (fd=%d). Всего: %d\n",
+                               client_fd, active_clients);
+                        fflush(stdout);
                         added = 1;
                         break;
                     }
                 }
                 if (!added)
                 {
-                    fprintf(stderr, "Достигнут лимит клиентов, соединение отклонено.\n");
+                    fprintf(stderr, "[СЕРВЕР] Достигнут лимит клиентов.\n");
                     close(client_fd);
                 }
             }
         }
 
-        /* 2. Проверяем всех активных клиентов на наличие данных или разрыв связи */
+        /* 2. Данные или отключение активных клиентов */
         for (int i = 1; i <= MAX_CLIENTS; i++)
         {
-            if (fds[i].fd == -1)
+            int cfd = fds[i].fd;
+            if (cfd == -1)
             {
                 continue;
             }
@@ -131,7 +138,7 @@ int main(void)
             if (fds[i].revents & (POLLIN | POLLHUP | POLLERR))
             {
                 char buf[BUF_SIZE];
-                ssize_t bytes_read = read(fds[i].fd, buf, sizeof(buf));
+                ssize_t bytes_read = read(cfd, buf, sizeof(buf));
 
                 if (bytes_read <= 0)
                 {
@@ -139,27 +146,30 @@ int main(void)
                     {
                         perror("read");
                     }
-                    /* Клиент закрыл соединение (0) или ошибка — освобождаем слот */
-                    close(fds[i].fd);
+                    close(cfd);
                     fds[i].fd = -1;
+                    active_clients--;
+                    printf("[СЕРВЕР] Клиент %d отключился.\n", cfd);
+                    printf("[СЕРВЕР] Осталось клиентов: %d\n", active_clients);
+                    fflush(stdout);
                 }
                 else
                 {
-                    /* Переводим полученную порцию в верхний регистр и сразу выводим */
                     for (ssize_t j = 0; j < bytes_read; j++)
                     {
                         buf[j] = (char)toupper((unsigned char)buf[j]);
                     }
+                    printf("[Клиент %d]: ", cfd);
+                    fflush(stdout);
                     if (write(STDOUT_FILENO, buf, (size_t)bytes_read) == -1)
                     {
-                        perror("write stdout");
+                        perror("write");
                     }
                 }
             }
         }
     }
 
-    /* Закрываем все оставшиеся сокеты и удаляем файл сокета при завершении */
     for (int i = 0; i <= MAX_CLIENTS; i++)
     {
         if (fds[i].fd != -1)
@@ -168,15 +178,19 @@ int main(void)
         }
     }
     unlink(SOCKET_PATH);
-    printf("\nСервер остановлен.\n");
+    printf("\n[СЕРВЕР] Остановлен.\n");
 
     return EXIT_SUCCESS;
 }
 
 /*
 gcc -std=gnu99 -Wall -Wextra task31_server.c -o server31 -lsocket -lnsl
-gcc -std=gnu99 -Wall -Wextra task31_client.c -o client31 -lsocket -lnsl
+gcc -std=gnu99 -Wall -Wextra task32_server.c -o server32 -lsocket -lnsl
+gcc -std=gnu99 -Wall -Wextra task_client.c -o client_multi -lsocket -lnsl
 
 ./server31 &
-./client31 "first client text" 5 & ./client31 "second client text" 5 &
+./client_multi ./unix_sock_31 client_a & ./client_multi ./unix_sock_31 client_b &
+
+./server32 &
+./client_multi ./unix_sock_32 client_a & ./client_multi ./unix_sock_32 client_b &
 */
