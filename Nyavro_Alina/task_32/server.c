@@ -1,3 +1,6 @@
+
+#define _POSIX_C_SOURCE 200809L
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -7,6 +10,7 @@
 #include <signal.h>
 #include <fcntl.h>
 #include <aio.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -17,6 +21,7 @@ struct client {
     int fd;
     int id;
     int active;
+    int aio_pending;
     char byte;
     struct aiocb cb;
 };
@@ -28,78 +33,178 @@ static void handle_sigint(int sig) {
     keep_running = 0;
 }
 
-/* Поставить заявку на чтение 1 байта для клиента */
-static int arm_read(struct client *c) {
-    memset(&c->cb, 0, sizeof(c->cb));
-    c->cb.aio_fildes = c->fd;
-    c->cb.aio_buf = &c->byte;
-    c->cb.aio_nbytes = 1;      /* критично для Solaris: 1 байт */
-    c->cb.aio_offset = 0;
-    c->cb.aio_sigevent.sigev_notify = SIGEV_NONE;
+// Записать все данные
+static int write_all(int fd, const void *buf, size_t len) {
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t off = 0;
 
-    if (aio_read(&c->cb) < 0) {
-        if (errno == EAGAIN || errno == EINPROGRESS)
-            return 0; /* нормально: заявка поставлена */
-        return -1;
+    while (off < len) {
+        ssize_t n = write(fd, p + off, len - off);
+
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+
+            return -1;
+        }
+
+        if (n == 0) {
+            errno = EIO;
+            return -1;
+        }
+
+        off += (size_t)n;
     }
+
     return 0;
 }
 
-/* Освободить слот клиента */
+// Пауза в миллисекундах
+static void sleep_ms(long milliseconds) {
+    struct timespec ts;
+
+    ts.tv_sec = milliseconds / 1000;
+    ts.tv_nsec = (milliseconds % 1000) * 1000000L;
+
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {
+        if (!keep_running)
+            break;
+    }
+}
+
+// Запустить AIO-чтение одного байта
+static int arm_read(struct client *c) {
+    if (c->aio_pending) {
+        errno = EBUSY;
+        return -1;
+    }
+
+    memset(&c->cb, 0, sizeof(c->cb));
+
+    c->cb.aio_fildes = c->fd;
+    c->cb.aio_buf = &c->byte;
+    c->cb.aio_nbytes = 1;
+    c->cb.aio_offset = 0;
+    c->cb.aio_sigevent.sigev_notify = SIGEV_NONE;
+
+    if (aio_read(&c->cb) < 0)
+        return -1;
+
+    c->aio_pending = 1;
+
+    return 0;
+}
+
+// Отключить клиента и освободить слот
 static void drop_client(struct client *c, int *clients_count) {
-    if (!c->active) return;
-    aio_cancel(c->fd, &c->cb);
+    if (!c->active)
+        return;
+
+    if (c->aio_pending) {
+        aio_cancel(c->fd, &c->cb);
+        shutdown(c->fd, SHUT_RDWR);
+
+        int err;
+
+        while ((err = aio_error(&c->cb)) == EINPROGRESS)
+            sleep_ms(1);
+
+        aio_return(&c->cb);
+        c->aio_pending = 0;
+    }
+
     close(c->fd);
+
     c->fd = -1;
     c->active = 0;
+
     (*clients_count)--;
-    printf("[СЕРВЕР] Клиент %d отключился. Осталось: %d\n", c->id, *clients_count);
+
+    printf("[СЕРВЕР] Клиент %d отключился. Осталось: %d\n",
+           c->id, *clients_count);
+
     fflush(stdout);
 }
 
 int main(void) {
     int server_fd;
     struct sockaddr_un addr;
+
     struct client clients[MAX_CLIENTS];
+
     int clients_count = 0;
     int next_id = 1;
 
+    // Настройка сигналов
     struct sigaction sa;
+
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handle_sigint;
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
+    sigemptyset(&sa.sa_mask);
 
-    // 1.
+    if (sigaction(SIGINT, &sa, NULL) < 0) {
+        perror("sigaction SIGINT");
+        exit(EXIT_FAILURE);
+    }
+
+    if (sigaction(SIGTERM, &sa, NULL) < 0) {
+        perror("sigaction SIGTERM");
+        exit(EXIT_FAILURE);
+    }
+
     unlink(SOCKET_PATH);
 
-    // 2.
+    // Создание слушающего сокета
     server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (server_fd < 0) { perror("socket"); exit(EXIT_FAILURE); }
 
-    // 3.
+    if (server_fd < 0) {
+        perror("socket");
+        exit(EXIT_FAILURE);
+    }
+
+    // Настройка адреса
     memset(&addr, 0, sizeof(addr));
+
     addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
 
-    // 4.
-    if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        perror("bind"); close(server_fd); exit(EXIT_FAILURE);
+    strncpy(addr.sun_path,
+            SOCKET_PATH,
+            sizeof(addr.sun_path) - 1);
+
+    // Привязка сокета
+    if (bind(server_fd,
+             (struct sockaddr *)&addr,
+             sizeof(addr)) < 0) {
+        perror("bind");
+        close(server_fd);
+        exit(EXIT_FAILURE);
     }
 
-    // 5.
+    // Ожидание подключений
     if (listen(server_fd, 5) < 0) {
-        perror("listen"); close(server_fd); unlink(SOCKET_PATH); exit(EXIT_FAILURE);
+        perror("listen");
+        close(server_fd);
+        unlink(SOCKET_PATH);
+        exit(EXIT_FAILURE);
     }
 
-    /* Слушающий сокет - неблокирующий для удобного accept */
+    // Неблокирующий слушающий сокет
     int flags = fcntl(server_fd, F_GETFL, 0);
-    fcntl(server_fd, F_SETFL, flags | O_NONBLOCK);
 
+    if (flags < 0 ||
+        fcntl(server_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        perror("fcntl server_fd");
+        close(server_fd);
+        unlink(SOCKET_PATH);
+        exit(EXIT_FAILURE);
+    }
+
+    // Инициализация массива клиентов
     for (int i = 0; i < MAX_CLIENTS; ++i) {
         clients[i].fd = -1;
-        clients[i].active = 0;
         clients[i].id = 0;
+        clients[i].active = 0;
+        clients[i].aio_pending = 0;
     }
 
     printf("[СЕРВЕР] AIO-сервер запущен на %s\n", SOCKET_PATH);
@@ -107,105 +212,155 @@ int main(void) {
     fflush(stdout);
 
     while (keep_running) {
-        // 1. Приём подключений 
+
+        // Приём новых подключений
         for (;;) {
             int client_fd = accept(server_fd, NULL, NULL);
+
             if (client_fd < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                if (errno == EINTR) continue;
+                if (errno == EINTR)
+                    continue;
+
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    break;
+
                 perror("accept");
                 break;
             }
 
-            /* КРИТИЧНО для Solaris: клиентские сокеты должны быть блокирующими */
+            // Клиентский сокет оставляем блокирующим
             int cflags = fcntl(client_fd, F_GETFL, 0);
-            if (cflags >= 0)
-                fcntl(client_fd, F_SETFL, cflags & ~O_NONBLOCK);
 
-            int slot = -1;
-            for (int j = 0; j < MAX_CLIENTS; ++j) {
-                if (!clients[j].active) { slot = j; break; }
-            }
-            if (slot == -1) {
-                fprintf(stderr, "[СЕРВЕР] Слишком много клиентов, отклоняем fd=%d\n", client_fd);
+            if (cflags < 0 ||
+                fcntl(client_fd,
+                      F_SETFL,
+                      cflags & ~O_NONBLOCK) < 0) {
+                perror("fcntl client_fd");
                 close(client_fd);
                 continue;
             }
 
+            // Поиск свободного слота
+            int slot = -1;
+
+            for (int j = 0; j < MAX_CLIENTS; ++j) {
+                if (!clients[j].active) {
+                    slot = j;
+                    break;
+                }
+            }
+
+            if (slot == -1) {
+                fprintf(stderr,
+                        "[СЕРВЕР] Слишком много клиентов, fd=%d\n",
+                        client_fd);
+
+                close(client_fd);
+                continue;
+            }
+
+            // Заполнение структуры клиента
             struct client *c = &clients[slot];
+
             c->fd = client_fd;
             c->id = next_id++;
             c->active = 1;
+            c->aio_pending = 0;
             c->byte = 0;
+
             clients_count++;
 
+            // Запуск асинхронного чтения
             if (arm_read(c) < 0) {
                 perror("aio_read");
+
                 close(client_fd);
+
                 c->fd = -1;
                 c->active = 0;
+                c->aio_pending = 0;
+
                 clients_count--;
                 continue;
             }
 
-            printf("[СЕРВЕР] Клиент %d подключён (slot=%d fd=%d). Всего: %d\n",
+            printf("[СЕРВЕР] Клиент %d подключён "
+                   "(slot=%d fd=%d). Всего: %d\n",
                    c->id, slot, client_fd, clients_count);
+
             fflush(stdout);
         }
 
-        /* 2. Опрос состояния AIO заявок */
+        // Проверка AIO-заявок
         for (int i = 0; i < MAX_CLIENTS; ++i) {
             struct client *c = &clients[i];
-            if (!c->active) continue;
+
+            if (!c->active || !c->aio_pending)
+                continue;
 
             int err = aio_error(&c->cb);
-            if (err == EINPROGRESS || err == EAGAIN) {
-                continue; /* ещё выполняется */
-            }
-            if (err == ECANCELED) {
+
+            if (err == EINPROGRESS)
                 continue;
-            }
+
+            // Получение результата завершённой операции
+            ssize_t n = aio_return(&c->cb);
+
+            c->aio_pending = 0;
+
             if (err != 0) {
-                fprintf(stderr, "[СЕРВЕР] aio_error для клиента %d: %s\n",
+                fprintf(stderr,
+                        "[СЕРВЕР] Ошибка AIO клиента %d: %s\n",
                         c->id, strerror(err));
+
                 drop_client(c, &clients_count);
                 continue;
             }
 
-            /* err == 0: операция завершена */
-            ssize_t n = aio_return(&c->cb);
-            if (n > 0) {
-                c->byte = (char)toupper((unsigned char)c->byte);
-                write(STDOUT_FILENO, &c->byte, 1);
-                /* сразу ставим новую заявку для этого клиента */
-                if (arm_read(c) < 0) {
-                    perror("aio_read");
-                    drop_client(c, &clients_count);
-                }
-            } else if (n == 0) {
-                /* EOF - клиент отключился */
+            // Клиент отключился
+            if (n == 0) {
                 drop_client(c, &clients_count);
-            } else {
+                continue;
+            }
+
+            if (n < 0) {
                 perror("aio_return");
                 drop_client(c, &clients_count);
+                continue;
+            }
+
+            // Перевод байта в верхний регистр
+            c->byte = (char)toupper((unsigned char)c->byte);
+
+            // Вывод полученного байта
+            if (write_all(STDOUT_FILENO, &c->byte, 1) < 0) {
+                perror("write stdout");
+                drop_client(c, &clients_count);
+                continue;
+            }
+
+            // Чтение следующего байта
+            if (arm_read(c) < 0) {
+                perror("aio_read");
+                drop_client(c, &clients_count);
+                continue;
             }
         }
 
-        // 3. Небольшая пауза, чтобы не грузить CPU
-        usleep(10000); /* 10 мс */
+        // Пауза для снижения нагрузки на CPU
+        sleep_ms(10);
     }
 
-    /* Завершение: отменяем заявки и закрываем сокеты */
+    // Завершение работы
     printf("\n[СЕРВЕР] Завершение работы...\n");
+
     for (int i = 0; i < MAX_CLIENTS; ++i) {
-        if (clients[i].active) {
-            aio_cancel(clients[i].fd, &clients[i].cb);
-            close(clients[i].fd);
-            clients[i].fd = -1;
-            clients[i].active = 0;
-        }
+        if (clients[i].active)
+            drop_client(&clients[i], &clients_count);
     }
+
     close(server_fd);
-    unlink(SOCKET_PATH);    
+    unlink(SOCKET_PATH);
+
     return 0;
 }
