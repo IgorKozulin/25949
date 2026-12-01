@@ -52,21 +52,24 @@ int main(void) {
     sigaction(SIGINT,  &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
-    // ---- Подготовка: unlink старого файла сокета, socket, bind, listen ----
-    /* unlink(SOCKET_PATH) перед bind() обязателен, иначе при повторном
-       запуске bind вернёт "Address already in use". */
+    // 1.
     unlink(SOCKET_PATH);
 
+    // 2.
     server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (server_fd < 0) { perror("socket"); exit(EXIT_FAILURE); }
 
+    // 3.
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
 
+    // 4.
     if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("bind"); close(server_fd); exit(EXIT_FAILURE);
     }
+
+    // 5.
     if (listen(server_fd, 5) < 0) {
         perror("listen"); close(server_fd); unlink(SOCKET_PATH); exit(EXIT_FAILURE);
     }
@@ -79,7 +82,7 @@ int main(void) {
         fds[i].events  = 0;
         fds[i].revents = 0;
     }
-    fds[0].fd     = server_fd;
+    fds[0].fd = server_fd;
     fds[0].events = POLLIN;
 
     printf("[СЕРВЕР] Запущен. Ожидание подключений на %s...\n", SOCKET_PATH);
@@ -97,11 +100,9 @@ int main(void) {
             perror("poll");
             break;
         }
-        if (ready == 0) continue; // таймаут - проверяем keep_running
+        if (ready == 0) continue; 
 
-        /* Проходим по массиву до nfds. Элементы с fd == -1 пропускаем.
-           revents заполняется функцией poll: POLLIN - есть данные для чтения
-           (или сокет закрыт клиентом), POLLHUP - соединение разорвано,
+        /* POLLIN - есть данные для чтения (или сокет закрыт клиентом), POLLHUP - соединение разорвано,
            POLLERR - ошибка на дескрипторе. */
         for (int i = 0; i < nfds; ++i) {
             if (fds[i].fd == -1) continue;
@@ -141,13 +142,6 @@ int main(void) {
 
                 } else {
                     // ---- Клиентский сокет: пришли данные ----
-                    /* bytes_read > 0: преобразуем буфер в верхний регистр
-                       (toupper) и выводим на экран.
-                       bytes_read == 0 (EOF): клиент закрыл соединение -
-                       немедленно закрываем дескриптор и удаляем из массива,
-                       иначе poll будет постоянно сигнализировать о готовности
-                       (busy loop).
-                       Ошибка (кроме EINTR): то же, что EOF. */
                     ssize_t n = read(fds[i].fd, buf, sizeof(buf));
 
                     if (n < 0) {
@@ -178,9 +172,6 @@ int main(void) {
             }
 
             // ---- POLLHUP / POLLERR: соединение разорвано или ошибка ----
-            /* Обрабатываем как отключение клиента: закрываем дескриптор
-               и освобождаем слот. Слушающий сокет сюда не должен попадать;
-               fd != -1 - защита, если слот уже освободили в блоке read выше. */
             if (fds[i].revents & (POLLERR | POLLHUP)) {
                 if (fds[i].fd != server_fd && fds[i].fd != -1) {
                     int fd = fds[i].fd;

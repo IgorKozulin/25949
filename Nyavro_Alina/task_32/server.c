@@ -70,23 +70,29 @@ int main(void) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
+    // 1.
     unlink(SOCKET_PATH);
 
+    // 2.
     server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (server_fd < 0) { perror("socket"); exit(EXIT_FAILURE); }
 
+    // 3.
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
 
+    // 4.
     if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("bind"); close(server_fd); exit(EXIT_FAILURE);
     }
+
+    // 5.
     if (listen(server_fd, 5) < 0) {
         perror("listen"); close(server_fd); unlink(SOCKET_PATH); exit(EXIT_FAILURE);
     }
 
-    /* Слушающий сокет — неблокирующий для удобного accept */
+    /* Слушающий сокет - неблокирующий для удобного accept */
     int flags = fcntl(server_fd, F_GETFL, 0);
     fcntl(server_fd, F_SETFL, flags | O_NONBLOCK);
 
@@ -101,7 +107,7 @@ int main(void) {
     fflush(stdout);
 
     while (keep_running) {
-        /* 1. Приём подключений */
+        // 1. Приём подключений 
         for (;;) {
             int client_fd = accept(server_fd, NULL, NULL);
             if (client_fd < 0) {
@@ -185,7 +191,7 @@ int main(void) {
             }
         }
 
-        /* 3. Небольшая пауза, чтобы не грузить CPU */
+        // 3. Небольшая пауза, чтобы не грузить CPU
         usleep(10000); /* 10 мс */
     }
 
