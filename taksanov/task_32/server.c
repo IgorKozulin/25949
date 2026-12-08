@@ -17,6 +17,7 @@
 
 typedef struct {
     int active;
+    int id;
     int fd;
     struct aiocb cb;
     char buf[BUF_SIZE];
@@ -90,6 +91,7 @@ int main(void) {
 
     Client clients[MAX_CLIENTS];
     memset(clients, 0, sizeof(clients));
+    int next_client_id = 0;
 
     while (!stop_server) {
         int did_work = 0;
@@ -104,7 +106,6 @@ int main(void) {
                 break;
             }
 
-            // На Solaris client_fd наследует O_NONBLOCK от server_fd — снимаем его для aio_read
             int cflags = fcntl(client_fd, F_GETFL, 0);
             if (cflags != -1) {
 #ifdef O_NDELAY
@@ -128,6 +129,7 @@ int main(void) {
             }
 
             clients[slot].active = 1;
+            clients[slot].id = ++next_client_id;
             clients[slot].fd = client_fd;
             if (start_async_read(&clients[slot]) == -1) {
                 close(client_fd);
@@ -153,6 +155,10 @@ int main(void) {
             }
 
             did_work = 1;
+
+            struct timespec t_start, t_end;
+            clock_gettime(CLOCK_MONOTONIC, &t_start);
+
             ssize_t n = aio_return(&clients[i].cb);
 
             if (err == 0 && n > 0) {
@@ -167,6 +173,23 @@ int main(void) {
                     }
                     out += w;
                 }
+                if (clients[i].buf[n - 1] != '\n') {
+                    write(STDOUT_FILENO, "\n", 1);
+                }
+
+                clock_gettime(CLOCK_MONOTONIC, &t_end);
+
+                if (clients[i].id == 1) {
+                    printf("[Client #1] Characters printed: %ld\n", (long)n);
+                    fflush(stdout);
+                } else if (clients[i].id == 2) {
+                    long long ns = (long long)(t_end.tv_sec - t_start.tv_sec) * 1000000000LL +
+                                   (long long)(t_end.tv_nsec - t_start.tv_nsec);
+                    printf("[Client #2] Processing time: %.3f ms (%lld ns)\n",
+                           (double)ns / 1000000.0, ns);
+                    fflush(stdout);
+                }
+
                 if (start_async_read(&clients[i]) == -1) {
                     close(clients[i].fd);
                     clients[i].active = 0;
@@ -180,10 +203,10 @@ int main(void) {
         // 3. Ожидаем завершения AIO-операций через aio_suspend
         if (!did_work && !stop_server) {
             if (active_count > 0) {
-                struct timespec ts = {0, 50000000L}; // 50 мс
+                struct timespec ts = {0, 50000000L};
                 aio_suspend(aiocb_list, active_count, &ts);
             } else {
-                struct timespec ts = {0, 20000000L}; // 20 мс
+                struct timespec ts = {0, 20000000L};
                 nanosleep(&ts, NULL);
             }
         }
